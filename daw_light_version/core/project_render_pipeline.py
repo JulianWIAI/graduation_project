@@ -116,6 +116,7 @@ class ProjectRenderPipeline:
 
         n_total = (
             (1 if (self._info.midi_tracks or self._info.step_events) else 0)
+            + len(getattr(self._info, "rt_midi_tracks", None) or [])
             + len(self._info.audio_tracks)
         )
         done = 0
@@ -140,6 +141,27 @@ class ProjectRenderPipeline:
             done += 1
             if progress_fn:
                 progress_fn(done, n_total)
+
+        # ── Layer 1b: SFZ / DS / WAV real-time player tracks ──────────────────
+        rt_tracks = getattr(self._info, "rt_midi_tracks", None) or []
+        if rt_tracks:
+            from .rt_offline_renderer import render_rt_track
+            for rt_track in rt_tracks:
+                if cancelled():
+                    return None
+                status(f"Rendering {rt_track.instrument_type.upper()} track: {rt_track.name}")
+                rt_buf = render_rt_track(rt_track, n_frames, self._info.bpm, self._sr)
+                if rt_buf is not None:
+                    renderer.mix_track(
+                        np.ascontiguousarray(rt_buf[0]),
+                        np.ascontiguousarray(rt_buf[1]),
+                        at_frame = 0,
+                        volume   = 1.0,
+                        pan      = 0.0,
+                    )
+                done += 1
+                if progress_fn:
+                    progress_fn(done, n_total)
 
         # ── Layer 2 & 3: Audio tracks (decode + FX) ───────────────────────────
         for audio_track in self._info.audio_tracks:

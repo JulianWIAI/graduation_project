@@ -71,6 +71,7 @@ from .grid_settings_panel import GridSettingsPanel
 from .export_dialog import ExportDialog as MasterExportDialog
 from .mastering_export_worker import TrackRenderInfo
 from .project_render_info import AutomationRenderInfo, MidiTrackRenderInfo, FullProjectRenderInfo
+from .rt_offline_renderer import RtTrackRenderInfo
 from .master_bus_python import get_master_bus
 from .master_bus_channel import MasterBusChannel
 from .sfz_engine_python import get_sfz_engine, parse_sfz
@@ -86,7 +87,10 @@ from .ai_mix_assistant import AIMixAssistant
 from .dspreset_parser import parse_dspreset
 from .dspreset_panel import DsPresetPanel
 from .dspreset_engine import get_ds_engine, load_preset_into_engine
+from .global_audio_mixer import GlobalAudioMixer
 from .dspreset_realtime_player import DsRealTimePlayer
+from .wav_instrument_engine import WavInstrumentEngine   # shared sampler engine (own module)
+from .wav_realtime_player import WavChannelHandle        # per-channel routing handle
 from .telemetry_manager import TelemetryManager
 from .translations import translate as _tr, LANGUAGES, LANGUAGE_LABELS
 
@@ -1790,6 +1794,7 @@ class MixerStrip(QFrame):
     track_selected = Signal(int)
     remove_clicked = Signal(int)
     name_changed   = Signal(int, str)
+    wav_dropped    = Signal(int, str)   # channel, wav_path
 
     def __init__(self, channel: int, name: str, color: str,
                  parent: Optional[QWidget] = None) -> None:
@@ -1925,8 +1930,29 @@ class MixerStrip(QFrame):
 
         lay.addStretch()
         self._building = False
+        self.setAcceptDrops(True)
 
     # ------------------------------------------------------------------
+
+    def dragEnterEvent(self, ev) -> None:
+        """Accept drags that contain at least one WAV/audio file URL."""
+        if ev.mimeData().hasUrls():
+            for url in ev.mimeData().urls():
+                path = url.toLocalFile()
+                if path.lower().endswith((".wav", ".flac", ".ogg", ".aiff", ".aif")):
+                    ev.acceptProposedAction()
+                    return
+        ev.ignore()
+
+    def dropEvent(self, ev) -> None:
+        """Load the first dropped audio file as the WAV instrument for this track."""
+        for url in ev.mimeData().urls():
+            path = url.toLocalFile()
+            if path.lower().endswith((".wav", ".flac", ".ogg", ".aiff", ".aif")):
+                self.wav_dropped.emit(self.channel, path)
+                ev.acceptProposedAction()
+                return
+        ev.ignore()
 
     def _on_vol(self, v: int) -> None:
         if not self._building:
@@ -2105,8 +2131,8 @@ class InstrumentSelectorDialog(QDialog):
 
     # Tab labels and matching accent colours for each instrument source.
     _TAB_LABELS = ["SF2  SOUNDFONT", "SFZ  INSTRUMENT",
-                   "VST3  PLUGIN",   "DS  DECENT SAMPLER"]
-    _TAB_COLORS = [C["cyan"], C["lime"], C["purple"], C["gold"]]
+                   "VST3  PLUGIN",   "DS  DECENT SAMPLER", "WAV  INSTRUMENT"]
+    _TAB_COLORS = [C["cyan"], C["lime"], C["purple"], C["gold"], C["orange"]]
 
     def __init__(self, engine: AudioEngine, track_name: str,
                  parent: Optional[QWidget] = None) -> None:
@@ -2116,6 +2142,7 @@ class InstrumentSelectorDialog(QDialog):
         self._sfz_path: str = ""
         self._vst3_path: str = ""
         self._ds_path:  str = ""   # Absolute path to the selected .dspreset file.
+        self._wav_path: str = ""   # Absolute path to the selected .wav file.
 
         self.setWindowTitle(f"Change Instrument  —  {track_name}")
         self.setMinimumSize(680, 540)
@@ -2152,6 +2179,8 @@ class InstrumentSelectorDialog(QDialog):
         self._stack.addWidget(self._build_vst3_page())
         # Decent Sampler page — file picker + zone summary table.
         self._stack.addWidget(self._build_ds_page())
+        # WAV instrument page — single file picker.
+        self._stack.addWidget(self._build_wav_page())
 
         # ── Bottom buttons ─────────────────────────────────────────────────
         btn_row = QHBoxLayout()
@@ -2433,6 +2462,60 @@ class InstrumentSelectorDialog(QDialog):
             self._ds_table.setItem(row, 3,
                 QTableWidgetItem(os.path.basename(zone.path)))
 
+    # ── WAV instrument page ────────────────────────────────────────────────
+
+    def _build_wav_page(self) -> QWidget:
+        """
+        WAV instrument tab page.
+
+        Single file picker — the user selects any WAV file; it is loaded
+        into WavRealTimePlayer with root note C4 and full keyboard range.
+        """
+        page = QWidget()
+        lay  = QVBoxLayout(page)
+        lay.setContentsMargins(0, 8, 0, 0)
+        lay.setSpacing(8)
+
+        browse_row = QHBoxLayout()
+        browse_row.addWidget(_label("WAV FILE", "text_dim", 10))
+        self._wav_path_lbl = QLabel("(no file selected)")
+        themed(self._wav_path_lbl,
+               lambda: f"color:{C['text_dim']}; font-size:10px; background:transparent;")
+        self._wav_path_lbl.setWordWrap(True)
+        browse_row.addWidget(self._wav_path_lbl, stretch=1)
+        browse_wav_btn = QPushButton("Browse WAV…")
+        browse_wav_btn.setFixedWidth(110)
+        themed(browse_wav_btn,
+               lambda: f"QPushButton {{ background:{C['deep']}; color:{C['orange']};"
+               f" border:1px solid {rgba(C['orange'], 0.4)}; border-radius:4px;"
+               f" padding:4px 10px; font-size:10px; }}"
+               f"QPushButton:hover {{ background:{rgba(C['orange'], 0.1)}; }}")
+        browse_wav_btn.clicked.connect(self._browse_wav)
+        browse_row.addWidget(browse_wav_btn)
+        lay.addLayout(browse_row)
+
+        hint = _label(
+            "The WAV file is played chromatically across the full keyboard.\n"
+            "Root note: C4  ·  Range: 0–127  ·  ADSR: default",
+            "text_dim", 9,
+        )
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        lay.addStretch()
+        return page
+
+    def _browse_wav(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open WAV Instrument",
+            os.path.expanduser("~"),
+            "WAV Audio (*.wav);;All Audio Files (*.wav *.flac *.ogg *.aiff);;All Files (*)",
+        )
+        if not path:
+            return
+        self._wav_path = path
+        self._wav_path_lbl.setText(os.path.basename(path))
+
     # ── SF2 slots ──────────────────────────────────────────────────────────
 
     def _on_cat(self, row: int) -> None:
@@ -2564,13 +2647,20 @@ class InstrumentSelectorDialog(QDialog):
                 return
             name = os.path.splitext(os.path.basename(self._vst3_path))[0]
             self._result = ("vst3", self._vst3_path, name)
-        else:           # DS — Decent Sampler (.dspreset)
+        elif idx == 3:  # DS — Decent Sampler (.dspreset)
             if not self._ds_path or not os.path.isfile(self._ds_path):
                 QMessageBox.warning(self, "No Preset",
                     "Please browse and select a .dspreset file.")
                 return
             name = os.path.splitext(os.path.basename(self._ds_path))[0]
             self._result = ("ds", self._ds_path, name)
+        else:           # WAV instrument
+            if not self._wav_path or not os.path.isfile(self._wav_path):
+                QMessageBox.warning(self, "No WAV File",
+                    "Please browse and select a WAV file.")
+                return
+            name = os.path.splitext(os.path.basename(self._wav_path))[0]
+            self._result = ("wav", self._wav_path, name)
         self._cleanup_preview()
         self.accept()
 
@@ -3065,6 +3155,9 @@ class AddTrackDialog(QDialog):
         # Decent Sampler track result (set when user picks a .dspreset file).
         self._result_ds_track:  Optional[MidiTrack]       = None
         self._result_ds_path:   str                       = ""
+        # WAV instrument track result (set when user picks a .wav file).
+        self._result_wav_track: Optional[MidiTrack]       = None
+        self._result_wav_path:  str                       = ""
 
         self.setWindowTitle("✦  Add Instrument Track")
         self.setMinimumSize(600, 500)
@@ -3178,6 +3271,15 @@ class AddTrackDialog(QDialog):
             f"QPushButton:hover {{ background:{rgba(C['warning'], 0.22)}; }}")
         ds_btn.clicked.connect(self._on_load_ds)
         alt_row.addWidget(ds_btn)
+
+        # WAV instrument track button.
+        wav_btn = QPushButton("▶  Load WAV Instrument…")
+        themed(wav_btn, lambda: f"QPushButton {{ background:{rgba(C['orange'], 0.08)};"
+            f" color:{C['orange']}; border:1px solid {rgba(C['orange'], 0.4)};"
+            f" border-radius:4px; padding:5px 14px; }}"
+            f"QPushButton:hover {{ background:{rgba(C['orange'], 0.22)}; }}")
+        wav_btn.clicked.connect(self._on_load_wav)
+        alt_row.addWidget(wav_btn)
 
         vst_btn = QPushButton("⬡  Load VST / AU Plugin…")
         themed(vst_btn, lambda: f"QPushButton {{ background:{rgba(C['accent'], 0.12)};"
@@ -3347,6 +3449,29 @@ class AddTrackDialog(QDialog):
         self._cleanup_preview()
         self.accept()
 
+    def _on_load_wav(self) -> None:
+        """Open a file picker for a WAV file, then accept with a WAV instrument track result."""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open WAV Instrument",
+            os.path.expanduser("~"),
+            "WAV Audio (*.wav);;All Audio Files (*.wav *.flac *.ogg *.aiff);;All Files (*)",
+        )
+        if not path:
+            return
+        name_edit = self._name_edit.text().strip()
+        name = name_edit or os.path.splitext(os.path.basename(path))[0]
+        ch = self._engine.next_free_channel(is_drums=False)
+        if ch == -1:
+            QMessageBox.warning(self, "No Free Channel",
+                "All 16 MIDI channels are occupied. Remove a track first.")
+            return
+        col = C["tracks"][ch % len(C["tracks"])]
+        self._result_wav_track = MidiTrack(name=name, channel=ch, color=col)
+        self._result_wav_path  = path
+        self._cleanup_preview()
+        self.accept()
+
     # ── Result accessors ───────────────────────────────────────────────────
 
     def result_track(self)     -> Optional[MidiTrack]:       return self._result_track
@@ -3356,6 +3481,8 @@ class AddTrackDialog(QDialog):
     def result_sfz_path(self)  -> str:                       return self._result_sfz_path
     def result_ds_track(self)  -> Optional[MidiTrack]:       return self._result_ds_track
     def result_ds_path(self)   -> str:                       return self._result_ds_path
+    def result_wav_track(self) -> Optional[MidiTrack]:       return self._result_wav_track
+    def result_wav_path(self)  -> str:                       return self._result_wav_path
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -4325,6 +4452,12 @@ class MainWindow(QMainWindow):
         self._instrument_names: Dict[int, str] = {}    # channel -> current preset name
         self._sfz_engines:     Dict[int, object] = {}  # channel -> SfizRealTimePlayer
         self._ds_engines:      Dict[int, object] = {}  # channel -> DsRealTimePlayer
+        self._wav_engines:     Dict[int, object] = {}  # channel -> WavChannelHandle
+        # Instrument file paths — kept in sync with the engine dicts so export
+        # can create fresh offline instances without touching live players.
+        self._sfz_paths:       Dict[int, str]    = {}  # channel -> .sfz path
+        self._ds_paths:        Dict[int, str]    = {}  # channel -> .dspreset path
+        self._wav_paths:       Dict[int, str]    = {}  # channel -> .wav path
         self._note_clipboard:  List[dict]     = []    # copy/paste buffer for piano roll notes
 
         # Per-audio-track FX engine and FX chain registry.
@@ -4365,6 +4498,13 @@ class MainWindow(QMainWindow):
         # in real-time when a step fires (independently of FluidSynth).
         self._rack_engine = RackSamplerEngine()
 
+        # Single shared audio stream — DS, SFZ, and WAV all mix here so they
+        # never compete for the audio device or fight the GIL in separate threads.
+        self._global_mixer = GlobalAudioMixer()
+
+        # WAV instrument engine registers itself with the mixer immediately.
+        self._wav_instrument_engine = WavInstrumentEngine(self._global_mixer)
+
         # Mapping of rack row_id → MIDI channel used as FluidSynth fallback
         # when no sample is loaded for that row.
         self._rack_row_fluid_ch: dict = {
@@ -4401,10 +4541,33 @@ class MainWindow(QMainWindow):
         self._init_audio_clip_playback()
         self._init_timeline_bridge()
 
-        # Load persisted preferences (language and theme)
+        # Load persisted preferences (language, theme, audio device)
         _qs = QSettings("SBS", "SynthMaster")
         self._lang  = _qs.value("language", "en")
         self._theme = _qs.value("theme",    "dark")
+
+        # Apply the saved audio output device so the DAW opens on the right device.
+        # Validate the saved name against the *current* machine's device list first —
+        # a macOS device name saved on one computer is unknown on Windows (and vice
+        # versa), which would cause set_device() to fail silently and produce no audio.
+        _saved_device = _qs.value("audio_device", None)
+        if _saved_device is not None:
+            try:
+                import sounddevice as _sd
+                _available = {
+                    d["name"]
+                    for d in _sd.query_devices()
+                    if d["max_output_channels"] > 0
+                }
+            except Exception:
+                _available = set()
+            if _saved_device in _available:
+                self._global_mixer.set_device(_saved_device)
+                self._rack_engine.set_device(_saved_device)
+            else:
+                # Saved device not found on this machine — clear the stale preference
+                # and fall back to the OS default so audio works immediately.
+                _qs.remove("audio_device")
 
         self.setWindowTitle(WINDOW_TITLE)
         self.setMinimumSize(1200, 750)
@@ -4574,8 +4737,10 @@ class MainWindow(QMainWindow):
         return menu
 
     def _build_settings_menu(self) -> QMenu:
-        """⚙ menu: language and theme as checkable sub-menus (replaces the old popup)."""
+        """⚙ menu: language, theme, and audio output device as checkable sub-menus."""
         menu = QMenu(self)
+
+        # ── Language sub-menu ─────────────────────────────────────────────────
         self._lang_menu = menu.addMenu(_tr("Language", self._lang))
         self._lang_group = QActionGroup(self)
         for code in LANGUAGES:
@@ -4584,6 +4749,8 @@ class MainWindow(QMainWindow):
             act.setChecked(code == self._lang)
             act.triggered.connect(lambda _=False, c=code: self._on_language_changed(c))
             self._lang_group.addAction(act)
+
+        # ── Theme sub-menu ────────────────────────────────────────────────────
         self._theme_menu = menu.addMenu(_tr("Theme", self._lang))
         self._theme_group = QActionGroup(self)
         self._theme_actions = {}
@@ -4594,7 +4761,60 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _=False, t=theme: self._on_theme_changed(t))
             self._theme_group.addAction(act)
             self._theme_actions[theme] = (act, label)
+
+        # ── Audio Output sub-menu ─────────────────────────────────────────────
+        # The device list is rebuilt every time the sub-menu is opened so that
+        # Bluetooth headphones paired after the app started are always visible.
+        menu.addSeparator()
+        self._audio_menu = menu.addMenu("🔊  Audio Output")
+        # Populate immediately (for the first open) and again on every aboutToShow.
+        self._populate_audio_menu()
+        self._audio_menu.aboutToShow.connect(self._populate_audio_menu)
+
         return menu
+
+    def _populate_audio_menu(self) -> None:
+        """
+        Rebuild the Audio Output sub-menu items from the current device list.
+
+        Called once at startup and again each time the sub-menu is about to open.
+        Re-querying sounddevice on every open ensures Bluetooth devices that were
+        connected after the app started (or after the last open) appear in the list.
+        """
+        # Remove all existing entries so we can repopulate cleanly.
+        self._audio_menu.clear()
+        self._audio_device_group = QActionGroup(self)
+
+        # Retrieve the saved device preference (None = OS default).
+        _saved_device = QSettings("SBS", "SynthMaster").value("audio_device", None)
+        self._audio_device = _saved_device
+
+        # "System Default" always appears first so the user can revert.
+        default_act = self._audio_menu.addAction("System Default")
+        default_act.setCheckable(True)
+        default_act.setChecked(_saved_device is None)
+        default_act.triggered.connect(
+            lambda _=False: self._on_audio_device_changed(None))
+        self._audio_device_group.addAction(default_act)
+
+        # Enumerate output devices — re-query on every call so newly connected
+        # Bluetooth devices (which macOS registers dynamically via Core Audio)
+        # are picked up without restarting the app.
+        try:
+            import sounddevice as sd
+            devices = sd.query_devices()
+            for dev in devices:
+                if dev.get("max_output_channels", 0) > 0:
+                    name = dev["name"]
+                    act  = self._audio_menu.addAction(name)
+                    act.setCheckable(True)
+                    act.setChecked(_saved_device == name)
+                    act.triggered.connect(
+                        lambda _=False, n=name: self._on_audio_device_changed(n))
+                    self._audio_device_group.addAction(act)
+        except Exception:
+            # sounddevice unavailable — leave the sub-menu with only the default.
+            pass
 
     def _setup_toolbar(self) -> None:
         tb = QToolBar("Actions")
@@ -5127,8 +5347,33 @@ class MainWindow(QMainWindow):
         sb.addPermanentWidget(self._st_beat)
 
     # ------------------------------------------------------------------
-    # Settings: language, theme  (⚙ menu in the toolbar)
+    # Settings: language, theme, audio output device  (⚙ menu in toolbar)
     # ------------------------------------------------------------------
+
+    def _on_audio_device_changed(self, device_name) -> None:
+        """
+        Called when the user selects an audio output device from the ⚙ menu.
+
+        `device_name` is a sounddevice device name string, or None for the OS
+        default.  Restarts GlobalAudioMixer and RackSamplerEngine on the new
+        device so the change takes effect immediately without a DAW restart.
+        Bluetooth headphones and external interfaces connected after launch are
+        handled this way.
+        """
+        # Persist the choice so it is restored on the next launch.
+        _qs = QSettings("SBS", "SynthMaster")
+        if device_name is None:
+            _qs.remove("audio_device")
+        else:
+            _qs.setValue("audio_device", device_name)
+
+        # Switch all sounddevice streams to the chosen device.
+        self._global_mixer.set_device(device_name)
+        self._rack_engine.set_device(device_name)
+
+        # Confirm in the status bar so the user knows the change was applied.
+        label = device_name if device_name else "System Default"
+        self._st_engine.setText(f"Audio output: {label}")
 
     def _on_language_changed(self, lang: str) -> None:
         self._lang = lang
@@ -5699,6 +5944,7 @@ class MainWindow(QMainWindow):
         strip.track_selected.connect(self._on_track_selected)
         strip.remove_clicked.connect(self._on_remove_track)
         strip.name_changed  .connect(self._on_track_renamed)
+        strip.wav_dropped   .connect(self._on_wav_dropped_on_strip)
         return strip
 
     def add_track(self, track: MidiTrack, plugin: InstrumentPlugin) -> None:
@@ -5723,6 +5969,7 @@ class MainWindow(QMainWindow):
         strip.track_selected.connect(self._on_track_selected)
         strip.remove_clicked.connect(self._on_remove_track)
         strip.name_changed  .connect(self._on_track_renamed)
+        strip.wav_dropped   .connect(self._on_wav_dropped_on_strip)
 
         # The initial track name IS the instrument preset name
         self._instrument_names[track.channel] = track.name
@@ -5745,6 +5992,7 @@ class MainWindow(QMainWindow):
         self._vst_manager.remove_track(channel)   # also stops real-time player
         # Stop and unregister any SFZ player on this channel.
         sfz_player = self._sfz_engines.pop(channel, None)
+        self._sfz_paths.pop(channel, None)
         if sfz_player is not None:
             self._engine.unregister_sfz_player(channel)
             try:
@@ -5754,10 +6002,21 @@ class MainWindow(QMainWindow):
 
         # Stop and unregister any Decent Sampler player on this channel.
         ds_player = self._ds_engines.pop(channel, None)
+        self._ds_paths.pop(channel, None)
         if ds_player is not None:
             self._engine.unregister_ds_player(channel)
             try:
                 ds_player.stop()
+            except Exception:
+                pass
+
+        # Stop and unregister any WAV instrument player on this channel.
+        wav_player = self._wav_engines.pop(channel, None)
+        self._wav_paths.pop(channel, None)
+        if wav_player is not None:
+            self._engine.unregister_wav_player(channel)
+            try:
+                wav_player.stop()
             except Exception:
                 pass
 
@@ -6177,6 +6436,7 @@ class MainWindow(QMainWindow):
         # Helper: stop and unregister SFZ player for this channel (if any).
         def _stop_sfz():
             old = self._sfz_engines.pop(channel, None)
+            self._sfz_paths.pop(channel, None)
             if old is not None:
                 self._engine.unregister_sfz_player(channel)
                 try:
@@ -6187,6 +6447,7 @@ class MainWindow(QMainWindow):
         # Helper: stop and unregister DS player for this channel (if any).
         def _stop_ds():
             old = self._ds_engines.pop(channel, None)
+            self._ds_paths.pop(channel, None)
             if old is not None:
                 self._engine.unregister_ds_player(channel)
                 try:
@@ -6194,12 +6455,24 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
 
+        # Helper: stop and unregister WAV player for this channel (if any).
+        def _stop_wav():
+            old = self._wav_engines.pop(channel, None)
+            self._wav_paths.pop(channel, None)
+            if old is not None:
+                self._engine.unregister_wav_player(channel)
+                try:
+                    old.stop()
+                except Exception:
+                    pass
+
         if kind == "sf2":
-            # When switching back to SF2, the SFZ / DS players must be stopped
+            # When switching back to SF2, all real-time players must be stopped
             # first — they have routing priority and would otherwise silence the
             # new FluidSynth selection.
             _stop_sfz()
             _stop_ds()
+            _stop_wav()
             _, sf2, bank, preset, preset_name = info
             self._instrument_names[channel] = preset_name
             plugin = InstrumentPlugin(
@@ -6215,9 +6488,10 @@ class MainWindow(QMainWindow):
                 f"Instrument changed → '{preset_name}'  (CH {channel + 1})")
 
         elif kind == "sfz":
-            # Stop any DS player — SFZ and DS would both claim real-time output.
+            # Stop any DS/WAV player — SFZ would otherwise conflict.
             # The existing SFZ player (if any) is cleaned up inside _start_sfz_player.
             _stop_ds()
+            _stop_wav()
             _, sfz_path, name = info
             self._instrument_names[channel] = name
             self._start_sfz_player(channel, sfz_path)
@@ -6229,9 +6503,10 @@ class MainWindow(QMainWindow):
                 f"SFZ instrument loaded → '{name}'  (CH {channel + 1})")
 
         elif kind == "vst3":
-            # VST3 takes priority over all other players; stop SFZ and DS.
+            # VST3 takes priority over all other players; stop SFZ, DS and WAV.
             _stop_sfz()
             _stop_ds()
+            _stop_wav()
             _, plugin_path, plugin_name = info
             self._instrument_names[channel] = plugin_name
             if strip:
@@ -6242,8 +6517,9 @@ class MainWindow(QMainWindow):
                 f"VST3 plugin assigned → '{plugin_name}'  (CH {channel + 1})")
 
         elif kind == "ds":
-            # Stop any SFZ player; DS handles its own SFZ → DS cleanup.
+            # Stop any SFZ/WAV player; DS handles its own cleanup.
             _stop_sfz()
+            _stop_wav()
             _, ds_path, ds_name = info
             self._instrument_names[channel] = ds_name
             self._start_ds_player(channel, ds_path)
@@ -6253,6 +6529,20 @@ class MainWindow(QMainWindow):
                 self._piano_roll_title.setText(f"PIANO ROLL  —  {track.name}")
             self._st_engine.setText(
                 f"DS instrument loaded → '{ds_name}'  (CH {channel + 1})")
+
+        elif kind == "wav":
+            # Stop all other real-time players before loading WAV.
+            _stop_sfz()
+            _stop_ds()
+            _, wav_path, wav_name = info
+            self._instrument_names[channel] = wav_name
+            self._start_wav_player(channel, wav_path)
+            if strip:
+                strip.set_instrument_name(wav_name)
+            if channel == self._selected_channel:
+                self._piano_roll_title.setText(f"PIANO ROLL  —  {track.name}")
+            self._st_engine.setText(
+                f"WAV instrument loaded → '{wav_name}'  (CH {channel + 1})")
 
     # ── Audio drop from arrangement view ──────────────────────────────────
 
@@ -6308,6 +6598,11 @@ class MainWindow(QMainWindow):
         ds_track = dlg.result_ds_track()
         if ds_track:
             self._on_add_ds_track(ds_track, dlg.result_ds_path())
+            return
+        # Check for a WAV instrument track.
+        wav_track = dlg.result_wav_track()
+        if wav_track:
+            self._on_add_wav_track(wav_track, dlg.result_wav_path())
             return
         track, plugin = dlg.result_track(), dlg.result_plugin()
         if track and plugin:
@@ -6419,12 +6714,13 @@ class MainWindow(QMainWindow):
         sfz_engine = get_sfz_engine(SfzRealTimePlayer.SAMPLE_RATE,
                                     SfzRealTimePlayer.BLOCK_SIZE)
         sfz_engine.load_sfz(sfz_path)
-        player = SfzRealTimePlayer(sfz_engine)
+        player = SfzRealTimePlayer(sfz_engine, mixer=self._global_mixer)
         if not player.start():
-            logger.warning("SFZ player could not start audio stream for CH %d", channel)
+            logger.warning("SFZ player could not register with audio mixer for CH %d", channel)
         # Wire telemetry push so the analyzer receives rendered audio.
         player._telemetry_push = self._telemetry.push_audio
         self._sfz_engines[channel] = player
+        self._sfz_paths[channel]   = sfz_path
         self._engine.register_sfz_player(channel, player)
 
     # ── Decent Sampler track management ───────────────────────────────────────
@@ -6480,14 +6776,15 @@ class MainWindow(QMainWindow):
             logger.warning(
                 "_start_ds_player: preset load failed for '%s': %s", ds_path, exc)
 
-        # Open the sounddevice audio stream.
-        player = DsRealTimePlayer(ds_engine)
+        # Register with the shared GlobalAudioMixer (no own stream opened).
+        player = DsRealTimePlayer(ds_engine, mixer=self._global_mixer)
         if not player.start():
             logger.warning(
-                "DS player could not open audio stream for CH %d", channel)
+                "DS player could not register with audio mixer for CH %d", channel)
 
         # Register with AudioEngine so note_on/off are routed here.
         self._ds_engines[channel] = player
+        self._ds_paths[channel]   = ds_path
         self._engine.register_ds_player(channel, player)
 
         # Wire the DS panel to this engine so its knobs/sliders update the sound.
@@ -6505,6 +6802,87 @@ class MainWindow(QMainWindow):
         # Nothing to do here yet — the panel handles engine routing directly.
         # This slot exists as a hook for future automation recording.
         pass
+
+    # ── WAV instrument track management ───────────────────────────────────────
+
+    def _on_add_wav_track(self, track: MidiTrack, wav_path: str) -> None:
+        """
+        Create a MIDI track backed by a plain WAV file (WavRealTimePlayer).
+        Root note defaults to C4 (MIDI 60); full keyboard range.
+        """
+        dummy_plugin = InstrumentPlugin(
+            name=track.name, sf2_path="", bank=0, preset=0, channel=track.channel)
+        self.add_track(track, dummy_plugin)
+
+        self._start_wav_player(track.channel, wav_path)
+
+        self._active_clip = None
+        self._piano_roll.set_active_clip(None)
+        self._on_track_selected(track.channel)
+        self._refresh_piano_roll()
+        self._st_engine.setText(
+            f"Engine: WAV Instrument '{track.name}' loaded  (CH {track.channel + 1})")
+
+    def _start_wav_player(self, channel: int, wav_path: str) -> None:
+        """
+        Load a WAV file into the shared WavInstrumentEngine for the given MIDI
+        channel.  Any previous WAV handle on this channel is removed first.
+        The shared engine keeps its single stream running throughout.
+        """
+        # Remove any previous handle for this channel from the routing table.
+        old = self._wav_engines.pop(channel, None)
+        if old is not None:
+            self._engine.unregister_wav_player(channel)
+            try:
+                old.stop()   # removes channel from shared engine, stream stays up
+            except Exception:
+                pass
+
+        handle = self._wav_instrument_engine.load_wav(channel, wav_path)
+        if handle is None:
+            logger.warning("_start_wav_player: could not load '%s'", wav_path)
+            return
+
+        self._wav_engines[channel] = handle
+        self._wav_paths[channel]   = wav_path
+        self._engine.register_wav_player(channel, handle)
+
+    @Slot(int, str)
+    def _on_wav_dropped_on_strip(self, channel: int, wav_path: str) -> None:
+        """
+        Called when the user drops a WAV/audio file onto a mixer strip.
+        Swaps the instrument on that channel to the dropped WAV file.
+        """
+        track = self._midi.get_track(channel)
+        if not track:
+            return
+        # Stop any existing real-time players on this channel.
+        sfz_old = self._sfz_engines.pop(channel, None)
+        if sfz_old is not None:
+            self._engine.unregister_sfz_player(channel)
+            try:
+                sfz_old.stop()
+            except Exception:
+                pass
+        ds_old = self._ds_engines.pop(channel, None)
+        if ds_old is not None:
+            self._engine.unregister_ds_player(channel)
+            try:
+                ds_old.stop()
+            except Exception:
+                pass
+
+        wav_name = os.path.splitext(os.path.basename(wav_path))[0]
+        self._instrument_names[channel] = wav_name
+        self._start_wav_player(channel, wav_path)
+
+        strip = self._mixer_strips.get(channel)
+        if strip:
+            strip.set_instrument_name(wav_name)
+        if channel == self._selected_channel:
+            self._piano_roll_title.setText(f"PIANO ROLL  —  {track.name}")
+        self._st_engine.setText(
+            f"WAV instrument loaded → '{wav_name}'  (CH {channel + 1})")
 
     def _on_add_vst_track(self, vst_track: VstTrack) -> None:
         """
@@ -6633,6 +7011,36 @@ class MainWindow(QMainWindow):
         for tid in list(self._audio_fx_chains.keys()):
             self._audio_player.unregister_track(tid)
         self._audio_fx_chains.clear()
+
+        # Stop all SFZ players and unregister them from the audio engine.
+        for ch, sfz_player in list(self._sfz_engines.items()):
+            self._engine.unregister_sfz_player(ch)
+            try:
+                sfz_player.stop()
+            except Exception:
+                pass
+        self._sfz_engines.clear()
+        self._sfz_paths.clear()
+
+        # Stop all Decent Sampler players and unregister them from the audio engine.
+        for ch, ds_player in list(self._ds_engines.items()):
+            self._engine.unregister_ds_player(ch)
+            try:
+                ds_player.stop()
+            except Exception:
+                pass
+        self._ds_engines.clear()
+        self._ds_paths.clear()
+
+        # Stop all WAV instrument players and unregister them from the audio engine.
+        for ch, wav_player in list(self._wav_engines.items()):
+            self._engine.unregister_wav_player(ch)
+            try:
+                wav_player.stop()
+            except Exception:
+                pass
+        self._wav_engines.clear()
+        self._wav_paths.clear()
 
         # Stop real-time instrument renderers (MIDI tracks with FX).
         for renderer in list(self._instrument_renderers.values()):
@@ -7222,6 +7630,58 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
+    def _build_rt_track_infos(self, midi_tracks) -> list:
+        """
+        Build a list of RtTrackRenderInfo for every MIDI track that uses an
+        SFZ, DS, or WAV real-time player instead of FluidSynth/SF2.
+
+        Called from both _on_export and _on_master_export so the same
+        snapshot logic is used for both export paths.
+        """
+        infos = []
+        for track in midi_tracks:
+            notes = list(track.notes)
+            if not notes:
+                continue
+            ch = track.channel
+
+            # Determine instrument type and path.
+            if ch in self._sfz_paths:
+                itype = "sfz"
+                ipath = self._sfz_paths[ch]
+            elif ch in self._ds_paths:
+                itype = "ds"
+                ipath = self._ds_paths[ch]
+            elif ch in self._wav_paths:
+                itype = "wav"
+                ipath = self._wav_paths[ch]
+            else:
+                continue   # SF2 / FluidSynth channel — handled by existing pipeline
+
+            # Mixer strip gain and pan.
+            strip  = self._mixer_strips.get(ch)
+            volume = (strip.vol.value() / 100.0) if strip else 1.0
+            pan    = (strip.pan.value() / 50.0)  if strip else 0.0
+
+            # FX chain (EQ, reverb, chorus) for this MIDI channel.
+            fx_chain = self._midi_fx_chains.get(ch)
+
+            # Humanizer (may be None if not enabled for this channel).
+            humanizer = self._midi_humanizers.get(ch)
+
+            infos.append(RtTrackRenderInfo(
+                channel         = ch,
+                name            = track.name or f"Track {ch + 1}",
+                notes           = notes,
+                instrument_type = itype,
+                instrument_path = ipath,
+                volume          = volume,
+                pan             = pan,
+                humanizer       = humanizer,
+                fx_chain        = fx_chain,
+            ))
+        return infos
+
     @Slot()
     def _on_export(self) -> None:
         """
@@ -7274,6 +7734,9 @@ class MainWindow(QMainWindow):
 
         step_events = self._midi._build_step_events(0.0, end_beat) if step_rows else []
 
+        # ── Build RT track render infos (SFZ / DS / WAV) ─────────────────────
+        rt_track_infos = self._build_rt_track_infos(midi_tracks)
+
         # ── Progress dialog ───────────────────────────────────────────────────
         prog = QProgressDialog("Preparing export…", "Cancel", 0, 100, self)
         prog.setWindowTitle("Exporting Project")
@@ -7293,6 +7756,7 @@ class MainWindow(QMainWindow):
             bit_depth=bit_depth,
             step_events=step_events,
             midi_fx_chains=self._midi_fx_chains,
+            rt_track_infos=rt_track_infos,
             parent=self,
         )
 
@@ -7443,13 +7907,18 @@ class MainWindow(QMainWindow):
                 "patterns before using the mastering export.")
             return
 
+        # ── Build RT track render infos (SFZ / DS / WAV) ─────────────────────
+        all_midi_tracks = self._midi.get_all_tracks()
+        rt_midi_tracks  = self._build_rt_track_infos(all_midi_tracks)
+
         # ── Build immutable project snapshot ──────────────────────────────────
         render_info = FullProjectRenderInfo(
-            midi_tracks  = midi_tracks,
-            audio_tracks = audio_track_infos,
-            step_events  = step_events,
-            bpm          = bpm,
-            sample_rate  = 44100,
+            midi_tracks    = midi_tracks,
+            audio_tracks   = audio_track_infos,
+            step_events    = step_events,
+            rt_midi_tracks = rt_midi_tracks,
+            bpm            = bpm,
+            sample_rate    = 44100,
         )
 
         # ── Default output directory / project name ───────────────────────────

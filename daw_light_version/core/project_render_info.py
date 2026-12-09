@@ -105,21 +105,25 @@ class FullProjectRenderInfo:
 
     Fields
     ------
-    midi_tracks  : List[MidiTrackRenderInfo]
-        All MIDI instrument tracks (rendered via FluidSynth).
-    audio_tracks : List[TrackRenderInfo]
+    midi_tracks    : List[MidiTrackRenderInfo]
+        All MIDI instrument tracks rendered via FluidSynth (SF2 instruments).
+    audio_tracks   : List[TrackRenderInfo]
         All audio file tracks (rendered by reading clips from disk).
         Uses the TrackRenderInfo dataclass from mastering_export_worker.py.
-    step_events  : list
+    step_events    : list
         Step-sequencer note events as (beat, channel, pitch, velocity, is_on)
         5-tuples.  Merged into the FluidSynth render pass at their beat positions.
-    bpm          : float
+    rt_midi_tracks : list[RtTrackRenderInfo]
+        SFZ, Decent Sampler, and WAV instrument tracks rendered offline by
+        rt_offline_renderer.render_rt_track().  Empty when no such tracks exist.
+    bpm            : float
         Project tempo used to convert beat positions to wall-clock seconds.
-    sample_rate  : int
+    sample_rate    : int
         Target sample rate for the rendered output (default 44100).
     """
-    midi_tracks:   List[MidiTrackRenderInfo]
-    audio_tracks:  list                       # List[TrackRenderInfo]
-    step_events:   list = field(default_factory=list)  # [(beat, ch, note, vel, is_on)]
-    bpm:           float = 120.0
-    sample_rate:   int   = 44100
+    midi_tracks:    List[MidiTrackRenderInfo]
+    audio_tracks:   list                       # List[TrackRenderInfo]
+    step_events:    list = field(default_factory=list)  # [(beat, ch, note, vel, is_on)]
+    rt_midi_tracks: list = field(default_factory=list)  # List[RtTrackRenderInfo]
+    bpm:            float = 120.0
+    sample_rate:    int   = 44100

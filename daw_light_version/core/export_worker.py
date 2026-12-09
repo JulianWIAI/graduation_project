@@ -70,6 +70,7 @@ class ExportWorker(QThread):
         bit_depth:       int = 24,      # 16, 24, or 32
         step_events:     Optional[List] = None,  # [(beat, ch, note, vel, is_on)]
         midi_fx_chains:  Optional[Dict] = None,  # {channel: AudioFxChain} — for automation
+        rt_track_infos:  Optional[List] = None,  # list[RtTrackRenderInfo] — SFZ/DS/WAV tracks
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -83,6 +84,7 @@ class ExportWorker(QThread):
         self._bit_depth     = bit_depth if bit_depth in (16, 24, 32) else 24
         self._step_events   = list(step_events) if step_events else []
         self._midi_fx       = dict(midi_fx_chains) if midi_fx_chains else {}
+        self._rt_tracks     = list(rt_track_infos) if rt_track_infos else []
 
     # ── QThread entry point ───────────────────────────────────────────────────
 
@@ -116,7 +118,7 @@ class ExportWorker(QThread):
 
         n_audio = len(self._audio_tracks)
         n_midi  = len(self._midi_tracks)
-        if n_audio == 0 and n_midi == 0 and not self._step_events:
+        if n_audio == 0 and n_midi == 0 and not self._step_events and not self._rt_tracks:
             self.log_msg.emit("Nothing to export — add some tracks first.")
             return False
 
@@ -139,6 +141,12 @@ class ExportWorker(QThread):
         if n_midi > 0 or self._step_events:
             self.log_msg.emit("Rendering MIDI tracks…")
             self._render_midi_tracks(exporter, total_frames)
+            if self.isInterruptionRequested():
+                return False
+
+        # ── Step 1b: render SFZ / DS / WAV real-time player tracks ────────────
+        if self._rt_tracks:
+            self._render_rt_tracks(exporter, total_frames)
             if self.isInterruptionRequested():
                 return False
 
@@ -352,6 +360,39 @@ class ExportWorker(QThread):
         )
         self.log_msg.emit(
             f"  MIDI render complete ({len(self._midi_tracks)} track(s)).")
+
+    # ── SFZ / DS / WAV offline rendering ─────────────────────────────────────
+
+    def _render_rt_tracks(self, exporter, total_frames: int) -> None:
+        """
+        Render all SFZ / DS / WAV real-time-player tracks offline and mix
+        them into the C++ OfflineExporter bus.
+
+        Each track is rendered independently by rt_offline_renderer.render_rt_track()
+        which creates a fresh engine instance so live GlobalAudioMixer state is
+        not affected.  Humanizer and FX chain (EQ, reverb, chorus) and mixer
+        gain/pan are all applied before mixing in.
+        """
+        from .rt_offline_renderer import render_rt_track
+
+        n = len(self._rt_tracks)
+        for idx, rt_track in enumerate(self._rt_tracks):
+            if self.isInterruptionRequested():
+                return
+            self.log_msg.emit(
+                f"  {rt_track.instrument_type.upper()} track "
+                f"{idx + 1}/{n}: {rt_track.name}"
+            )
+            buf = render_rt_track(rt_track, total_frames, self._bpm, EXPORT_SAMPLE_RATE)
+            if buf is not None:
+                exporter.mix_in(
+                    np.ascontiguousarray(buf[0]),
+                    np.ascontiguousarray(buf[1]),
+                    0,
+                    1.0,
+                )
+
+        self.log_msg.emit(f"  RT tracks complete ({n} track(s)).")
 
     # ── Audio clip mixing ─────────────────────────────────────────────────────
 

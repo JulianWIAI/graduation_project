@@ -52,6 +52,8 @@ class RackSamplerEngine:
         self._samplers: Dict[int, object] = {}
         self._lock     = threading.Lock()
         self._stream   = None
+        # None = OS default output device.  Changed via set_device().
+        self._device   = None
         self._start_stream()
 
     # ── Audio stream ───────────────────────────────────────────────────────────
@@ -65,6 +67,7 @@ class RackSamplerEngine:
                 channels   = 2,
                 dtype      = "float32",
                 blocksize  = BLOCK_SIZE,
+                device     = self._device,   # None = OS default
                 callback   = self._audio_callback,
             )
             self._stream.start()
@@ -72,6 +75,24 @@ class RackSamplerEngine:
         except Exception as exc:
             logger.warning("RackSamplerEngine: sounddevice unavailable — %s.", exc)
             self._stream = None
+
+    def set_device(self, device) -> None:
+        """
+        Switch output to a different audio device without losing loaded samples.
+        Closes the current stream and reopens it on `device` (int index, str name
+        substring, or None for the OS default).
+        """
+        self._device = device
+        # Tear down the existing stream before reopening on the new device.
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+        self._start_stream()
+        logger.info("RackSamplerEngine: switched to device %s.", device)
 
     def _audio_callback(
         self,

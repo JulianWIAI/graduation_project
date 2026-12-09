@@ -120,14 +120,34 @@ class _Voice:
         # --- build read positions ---
         positions = np.arange(n, dtype=np.float64) * self.advance + self.pos
         end_idx   = positions < (self.n_frames - 1)
-        # Clamp positions so np.interp doesn't extrapolate
+        # Clamp positions to the valid sample range before indexing.
         positions_c = np.clip(positions, 0.0, self.n_frames - 1.0001)
-        src_idx = np.arange(self.n_frames, dtype=np.float32)
-        l = np.interp(positions_c, src_idx, self.sample_l).astype(np.float32)
-        r = np.interp(positions_c, src_idx, self.sample_r).astype(np.float32)
 
-        l *= env * self.vel
-        r *= env * self.vel
+        # Direct linear interpolation — replaces np.interp(positions_c, src_idx, sample).
+        #
+        # The old code built src_idx = np.arange(self.n_frames) on every render call.
+        # For a 10-second sample at 44100 Hz that is a 441,000-element array (1.7 MB)
+        # created for every active voice on every audio block (~23 ms).  A 4-note chord
+        # triggers four voices: 4 × 1.7 MB = 6.8 MB per block → Python GC fires
+        # continuously → crackling and "looping" glitches.
+        #
+        # Because xp is always [0, 1, 2, …, N-1] we can directly address the sample
+        # arrays by integer index instead of doing a binary search (which is what
+        # np.interp does internally).  This eliminates the large allocation entirely
+        # and replaces O(block_size × log N) binary searches with O(block_size) direct
+        # array reads.
+        idx0 = positions_c.astype(np.int64)                # floor index into sample
+        idx1 = np.minimum(idx0 + 1, self.n_frames - 1)    # next index, clamped at end
+        frac = (positions_c - idx0).astype(np.float32)    # fractional part [0, 1)
+        # sample arrays are float32 → result is float32, no .astype() copy needed
+        l = self.sample_l[idx0] + frac * (self.sample_l[idx1] - self.sample_l[idx0])
+        r = self.sample_r[idx0] + frac * (self.sample_r[idx1] - self.sample_r[idx0])
+
+        # Apply ADSR envelope and velocity in-place to avoid two temporary allocations
+        # that `l *= env * self.vel` would create (one for `env * self.vel`).
+        env *= self.vel
+        l   *= env
+        r   *= env
 
         # Zero out frames past end of sample
         if not np.all(end_idx):

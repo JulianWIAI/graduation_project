@@ -328,6 +328,7 @@ class AudioEngine:
         self._vst_players: Dict[int, object] = {}  # channel → VstRealTimePlayer
         self._sfz_players: Dict[int, object] = {}  # channel → SfzRealTimePlayer
         self._ds_players:  Dict[int, object] = {}  # channel → DsRealTimePlayer
+        self._wav_players: Dict[int, object] = {}  # channel → WavRealTimePlayer
         self._claimed_channels: set = set()        # channels allocated by next_free_channel
 
         # Dedicated MIDI channel used exclusively for instrument auditioning.
@@ -581,6 +582,17 @@ class AudioEngine:
         self._ds_players.pop(channel, None)
         self._claimed_channels.discard(channel)
 
+    # ── WAV instrument real-time player registration ──────────────────────
+
+    def register_wav_player(self, channel: int, player: object) -> None:
+        """Register a WavRealTimePlayer for *channel*; note_on/off route there."""
+        self._wav_players[channel] = player
+
+    def unregister_wav_player(self, channel: int) -> None:
+        """Remove WAV routing for *channel*. Caller must stop the player."""
+        self._wav_players.pop(channel, None)
+        self._claimed_channels.discard(channel)
+
     def get_instruments(self) -> List[InstrumentPlugin]:
         """Return a snapshot of all registered instruments."""
         return list(self._instruments.values())
@@ -609,7 +621,8 @@ class AudioEngine:
                     | set(self._instruments.keys())
                     | set(self._vst_players.keys())
                     | set(self._sfz_players.keys())
-                    | set(self._ds_players.keys()))
+                    | set(self._ds_players.keys())
+                    | set(self._wav_players.keys()))
         for candidate in list(range(0, 9)) + list(range(10, 16)):
             if candidate not in occupied:
                 self._claimed_channels.add(candidate)
@@ -622,18 +635,35 @@ class AudioEngine:
 
     def apply_effect_chain(self, effect_chain) -> None:
         """
-        Push an EffectChain's parameters to FluidSynth for its channel.
+        Push an EffectChain's parameters to the appropriate backend.
 
-        Called by the GUI whenever a slider or knob changes.  Also pushes
-        global reverb/chorus parameters so the shared DSP unit reflects
-        the currently focused track's settings.
+        For FluidSynth (SF2) instruments: sends CC messages so EQ, reverb,
+        and chorus are applied by the C synthesiser.
+
+        For real-time players (SFZ, DS, WAV): forwards the chain to the
+        player's RtEffectProcessor so EQ, reverb, and chorus are applied
+        to the rendered audio buffers on every block.
+
+        Called by the GUI whenever a slider or knob changes, and when a
+        track is first selected.
 
         Args:
             effect_chain: An `effects.EffectChain` instance.
         """
+        # Push CC-based effects to FluidSynth (SF2 instruments).
         effect_chain.apply(self._fs)
         effect_chain.apply_reverb_global(self._fs)
         effect_chain.apply_chorus_global(self._fs)
+
+        # Forward to real-time player (SFZ / DS / WAV) if one owns this channel.
+        # effect_chain.channel identifies which channel's player to target.
+        channel = getattr(effect_chain, "channel", None)
+        if channel is not None:
+            for players in (self._sfz_players, self._ds_players, self._wav_players):
+                player = players.get(channel)
+                if player is not None and hasattr(player, "set_effect_chain"):
+                    player.set_effect_chain(effect_chain)
+                    break
 
     def note_on_with_effects(
         self, channel: int, pitch: int,
@@ -793,40 +823,55 @@ class AudioEngine:
 
     def note_on(self, channel: int, pitch: int, velocity: int = 100) -> None:
         """
-        Send a MIDI Note-On message to the synthesiser or VST player.
+        Send a MIDI Note-On message to the synthesiser or real-time player.
 
-        If a VstRealTimePlayer is registered for *channel* it receives the
-        event; otherwise FluidSynth handles it as before.
+        Mute, solo, and fader gain are applied here for ALL backends.
+        FluidSynth instruments receive gain via CC 7 (set in set_gain/set_pan),
+        so velocity is passed unscaled to FluidSynth.  Real-time players
+        (VST, SFZ, DS, WAV) have no FluidSynth CC channel, so gain is baked
+        into the velocity value before forwarding.
         """
-        # Route to VST real-time player when one is registered for this channel.
+        # --- Mute / solo gate (applies to every backend) ----------------------
+        plugin = self._instruments.get(channel)
+        if plugin:
+            if plugin.muted:
+                return
+            # Solo: if any track is soloed, only soloed tracks pass through.
+            if any(p.soloed for p in self._instruments.values()):
+                if not plugin.soloed:
+                    return
+
+        # --- Route to real-time players (VST / SFZ / DS / WAV) ---------------
+        # Velocity is forwarded unchanged — gain and pan are applied post-render
+        # inside each player's render() method so they work dynamically (e.g.
+        # moving the fader while a pad is sustaining).  Scaling velocity here
+        # would corrupt SFZ/DS velocity-layer selection (soft vs hard samples).
+
         vst_player = self._vst_players.get(channel)
         if vst_player is not None:
             vst_player.note_on(pitch, velocity)
             return
 
-        # Route to SFZ real-time player when one is registered for this channel.
         sfz_player = self._sfz_players.get(channel)
         if sfz_player is not None:
             sfz_player.note_on(pitch, velocity)
             return
 
-        # Route to Decent Sampler real-time player when registered.
         ds_player = self._ds_players.get(channel)
         if ds_player is not None:
             ds_player.note_on(pitch, velocity)
             return
 
+        wav_player = self._wav_players.get(channel)
+        if wav_player is not None:
+            wav_player.note_on(pitch, velocity)
+            return
+
+        # --- FluidSynth (SF2) path --------------------------------------------
+        # Gain is already applied to this channel via CC 7 in set_gain(), so
+        # velocity is forwarded unchanged.
         if not self._running or self._fs is None:
             return
-
-        plugin = self._instruments.get(channel)
-        if plugin and plugin.muted:
-            return
-
-        any_soloed = any(p.soloed for p in self._instruments.values())
-        if any_soloed and plugin and not plugin.soloed:
-            return
-
         try:
             self._fs.noteon(channel, pitch, velocity)
         except Exception as exc:
@@ -848,6 +893,12 @@ class AudioEngine:
         ds_player = self._ds_players.get(channel)
         if ds_player is not None:
             ds_player.note_off(pitch)
+            return
+
+        # Route note-off to the WAV instrument player when registered.
+        wav_player = self._wav_players.get(channel)
+        if wav_player is not None:
+            wav_player.note_off(pitch)
             return
 
         if not self._running or self._fs is None:
@@ -908,7 +959,16 @@ class AudioEngine:
         plugin = self._instruments.get(channel)
         if plugin:
             plugin.gain = max(0.0, min(1.0, gain))
-            self._apply_channel_effects(plugin)
+            self._apply_channel_effects(plugin)   # sends CC 7 to FluidSynth
+
+        # Forward to any real-time player on this channel so it can apply gain
+        # post-render (FluidSynth uses CC 7; real-time players scale audio output).
+        for players in (self._vst_players, self._sfz_players,
+                        self._ds_players, self._wav_players):
+            player = players.get(channel)
+            if player is not None and hasattr(player, "set_gain"):
+                player.set_gain(max(0.0, min(1.0, gain)))
+                break
 
     def set_pan(self, channel: int, pan: float) -> None:
         """
@@ -925,7 +985,16 @@ class AudioEngine:
         plugin = self._instruments.get(channel)
         if plugin:
             plugin.pan = max(-1.0, min(1.0, pan))
-            self._apply_channel_effects(plugin)
+            self._apply_channel_effects(plugin)   # sends CC 10 to FluidSynth
+
+        # Forward to any real-time player on this channel so it can apply pan
+        # post-render (equal-power panning applied directly to the audio buffers).
+        for players in (self._vst_players, self._sfz_players,
+                        self._ds_players, self._wav_players):
+            player = players.get(channel)
+            if player is not None and hasattr(player, "set_pan"):
+                player.set_pan(max(-1.0, min(1.0, pan)))
+                break
 
     def set_reverb(self, channel: int, amount: float) -> None:
         """
