@@ -2101,7 +2101,7 @@ class TransportBar(QWidget):
         self.octave_spin = QSpinBox()
         self.octave_spin.setRange(-3, 3)
         self.octave_spin.setValue(0)
-        self.octave_spin.setFixedWidth(48)
+        self.octave_spin.setFixedWidth(56)
         lay.addWidget(self.octave_spin)
 
         lay.addSpacing(12)
@@ -3513,14 +3513,16 @@ class TrackArrangeView(QWidget):
     files_dropped                = Signal(list, float)  # [paths], beat_position
     clip_selected                = Signal(int, int)     # channel, clip_id
     clip_edit_requested          = Signal(int, int)     # channel, clip_id  (simple click, no drag)
-    clip_moved                   = Signal(int, int, float)   # channel, clip_id, new_start_beat
-    clip_resized                 = Signal(int, int, float)   # channel, clip_id, new_duration_beats
-    clip_deleted                 = Signal(int, int)     # channel, clip_id
-    clip_duplicated              = Signal(int, int)     # channel, clip_id
-    clip_create_requested        = Signal(int, float)   # channel, beat_position
-    audio_clip_moved             = Signal(int, int, float)   # track_id, clip_id, new_start_beat
-    audio_clip_resized           = Signal(int, int, float)   # track_id, clip_id, new_duration_secs
-    audio_clip_deleted           = Signal(int, int)     # track_id, clip_id
+    clip_moved                   = Signal(int, int, float)         # channel, clip_id, new_start_beat
+    clip_resized                 = Signal(int, int, float)         # channel, clip_id, new_duration_beats
+    clip_left_resized            = Signal(int, int, float, float)  # channel, clip_id, new_start, new_dur
+    clip_deleted                 = Signal(int, int)                # channel, clip_id
+    clip_duplicated              = Signal(int, int)                # channel, clip_id
+    clip_create_requested        = Signal(int, float)              # channel, beat_position
+    audio_clip_moved             = Signal(int, int, float)         # track_id, clip_id, new_start_beat
+    audio_clip_resized           = Signal(int, int, float)         # track_id, clip_id, new_duration_secs
+    audio_clip_left_resized      = Signal(int, int, float, float)  # track_id, clip_id, new_start, new_dur_secs
+    audio_clip_deleted           = Signal(int, int)                # track_id, clip_id
     audio_clip_duplicated        = Signal(int, int)     # track_id, clip_id
     scroll_x_changed             = Signal(float)        # view_x
     loop_region_changed          = Signal(float, float) # start_beat, end_beat
@@ -3551,7 +3553,9 @@ class TrackArrangeView(QWidget):
         self._tracks:         List[MidiTrack]  = []
         self._audio_tracks:   List[AudioTrack] = []
         self._active_channel: int   = 0
-        self._selected_clip_id: int = -1   # clip_id of the highlighted clip
+        self._selected_clip_id:      int = -1    # clip_id of the highlighted clip
+        self._selected_clip_channel: int = -1    # channel (MIDI) or track_id (audio) of selected clip
+        self._selected_clip_kind:    str = ""    # "midi" | "audio"
         self._view_x:         float = 0.0
         self._total_beats:    float = 32.0
         self._bpm:            float = 120.0
@@ -3594,6 +3598,7 @@ class TrackArrangeView(QWidget):
         self._auto_tracks: set = set()
 
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.ClickFocus)   # Allow keyboard events (Delete/Backspace)
         themed(self, lambda: f"background:{C['abyss']};")
         self.setAcceptDrops(True)   # Enable file drag-drop from OS file manager.
         self._resize_widget()
@@ -3699,8 +3704,8 @@ class TrackArrangeView(QWidget):
         Hit-test (mx, my) against all visible clip blocks.
 
         Returns (channel_or_id, clip, row_type, hit_type) where:
-            row_type = "midi" | "audio"
-            hit_type = "body" | "resize"
+            row_type  = "midi" | "audio"
+            hit_type  = "body" | "resize" (right edge) | "resize_left" (left edge)
         or (None, None, None, None) if nothing was hit.
         """
         for idx, track in enumerate(self._tracks):
@@ -3711,9 +3716,12 @@ class TrackArrangeView(QWidget):
                 cx = self._beat_to_x(clip.start_beat)
                 cw = max(20, int(clip.duration * self.BEAT_WIDTH))
                 if cx <= mx <= cx + cw:
-                    hit = ("resize"
-                           if mx >= cx + cw - self.RESIZE_GRIP
-                           else "body")
+                    if mx >= cx + cw - self.RESIZE_GRIP:
+                        hit = "resize"
+                    elif mx <= cx + self.RESIZE_GRIP:
+                        hit = "resize_left"
+                    else:
+                        hit = "body"
                     return track.channel, clip, "midi", hit
             return None, None, None, None
 
@@ -3728,9 +3736,12 @@ class TrackArrangeView(QWidget):
                          if aclip.duration_seconds > 0 else 4.0)
                 cw = max(40, int(dur_b * self.BEAT_WIDTH))
                 if cx <= mx <= cx + cw:
-                    hit = ("resize"
-                           if mx >= cx + cw - self.RESIZE_GRIP
-                           else "body")
+                    if mx >= cx + cw - self.RESIZE_GRIP:
+                        hit = "resize"
+                    elif mx <= cx + self.RESIZE_GRIP:
+                        hit = "resize_left"
+                    else:
+                        hit = "body"
                     return atrack.track_id, aclip, "audio", hit
             return None, None, None, None
 
@@ -3903,14 +3914,17 @@ class TrackArrangeView(QWidget):
         p.drawText(bx + 6, y + 16, clip_label[:20])
 
         # Mini note preview inside the clip block
-        if clip.notes:
-            pmin = min(n.pitch for n in clip.notes)
-            pmax = max(n.pitch for n in clip.notes)
+        # Notes before content_offset are trimmed from the front and not drawn.
+        offset = getattr(clip, "content_offset", 0.0)
+        visible_notes = [n for n in clip.notes if n.start_beat >= offset]
+        if visible_notes:
+            pmin = min(n.pitch for n in visible_notes)
+            pmax = max(n.pitch for n in visible_notes)
             span = max(pmax - pmin, 12)
             area_h = h - 20
             p.setPen(QPen(color, 1.5))
-            for note in clip.notes:
-                nx = bx + int(note.start_beat * self.BEAT_WIDTH)
+            for note in visible_notes:
+                nx = bx + int((note.start_beat - offset) * self.BEAT_WIDTH)
                 nw_px = max(2, int(note.duration * self.BEAT_WIDTH) - 1)
                 nt = y + 8 + area_h - int((note.pitch - pmin) / span * area_h)
                 if bx - 2 <= nx <= bx + bw + 2:
@@ -4137,7 +4151,9 @@ class TrackArrangeView(QWidget):
             _, clip, _, hit = self._find_clip_at(mx, my)
 
             if clip is not None and ev.button() == Qt.LeftButton:
-                self._selected_clip_id = clip.clip_id
+                self._selected_clip_id      = clip.clip_id
+                self._selected_clip_channel = track.channel
+                self._selected_clip_kind    = "midi"
                 self.clip_selected.emit(track.channel, clip.clip_id)
                 if hit == "resize":
                     self._clip_drag_mode     = "resize"
@@ -4147,6 +4163,15 @@ class TrackArrangeView(QWidget):
                     self._drag_clip_id       = clip.clip_id
                     self._drag_clip_orig_dur = clip.duration
                     self._drag_start_x       = mx
+                elif hit == "resize_left":
+                    self._clip_drag_mode       = "resize_left"
+                    self._drag_kind            = "midi"
+                    self._drag_channel         = track.channel
+                    self._drag_track_key       = track.channel
+                    self._drag_clip_id         = clip.clip_id
+                    self._drag_clip_orig_start = clip.start_beat
+                    self._drag_clip_orig_dur   = clip.duration
+                    self._drag_start_x         = mx
                 else:
                     self._clip_drag_mode       = "move"
                     self._drag_kind            = "midi"
@@ -4200,6 +4225,9 @@ class TrackArrangeView(QWidget):
             _, aclip, _, hit = self._find_clip_at(mx, my)
 
             if aclip is not None and ev.button() == Qt.LeftButton:
+                self._selected_clip_id      = aclip.clip_id
+                self._selected_clip_channel = atrack.track_id
+                self._selected_clip_kind    = "audio"
                 if hit == "resize":
                     secs_per_beat = 60.0 / max(20.0, self._bpm)
                     self._clip_drag_mode     = "resize"
@@ -4208,6 +4236,15 @@ class TrackArrangeView(QWidget):
                     self._drag_clip_id       = aclip.clip_id
                     self._drag_clip_orig_dur = aclip.duration_seconds
                     self._drag_start_x       = mx
+                elif hit == "resize_left":
+                    secs_per_beat = 60.0 / max(20.0, self._bpm)
+                    self._clip_drag_mode       = "resize_left"
+                    self._drag_kind            = "audio"
+                    self._drag_track_key       = atrack.track_id
+                    self._drag_clip_id         = aclip.clip_id
+                    self._drag_clip_orig_start = aclip.start_beat
+                    self._drag_clip_orig_dur   = aclip.duration_seconds
+                    self._drag_start_x         = mx
                 else:
                     self._clip_drag_mode       = "move"
                     self._drag_kind            = "audio"
@@ -4275,14 +4312,50 @@ class TrackArrangeView(QWidget):
             self.update()
             return
 
-        # Update cursor to hint at resize grip
+        if self._clip_drag_mode == "resize_left" and self._drag_clip_id >= 0:
+            # Left-edge drag: move start forward/back while keeping right edge fixed.
+            dx_beats = (mx - self._drag_start_x) / self.BEAT_WIDTH
+            if self._drag_kind == "audio":
+                secs_per_beat = 60.0 / max(20.0, self._bpm)
+                dx_secs = dx_beats * secs_per_beat
+                new_start_secs = self._drag_clip_orig_start * secs_per_beat + dx_secs
+                new_start_beat = max(0.0, new_start_secs / secs_per_beat)
+                new_dur = max(0.1, self._drag_clip_orig_dur - (new_start_beat - self._drag_clip_orig_start) * secs_per_beat)
+                self.audio_clip_left_resized.emit(self._drag_track_key,
+                                                  self._drag_clip_id,
+                                                  float(new_start_beat),
+                                                  float(new_dur))
+            else:
+                new_start = max(0.0, round(self._drag_clip_orig_start + dx_beats))
+                new_dur   = max(1.0, round(self._drag_clip_orig_dur   - (new_start - self._drag_clip_orig_start)))
+                self.clip_left_resized.emit(self._drag_channel, self._drag_clip_id,
+                                            float(new_start), float(new_dur))
+            self.update()
+            return
+
+        # Update cursor to hint at resize grips
         _, clip, _, hit = self._find_clip_at(mx, ev.y())
-        if clip is not None and hit == "resize":
+        if clip is not None and hit in ("resize", "resize_left"):
             self.setCursor(Qt.SizeHorCursor)
         elif clip is not None:
             self.setCursor(Qt.OpenHandCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
+
+    def keyPressEvent(self, ev) -> None:
+        """Delete or Backspace removes the currently selected clip."""
+        if ev.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self._selected_clip_id >= 0:
+            if self._selected_clip_kind == "midi" and self._selected_clip_channel >= 0:
+                self.clip_deleted.emit(self._selected_clip_channel, self._selected_clip_id)
+            elif self._selected_clip_kind == "audio" and self._selected_clip_channel >= 0:
+                self.audio_clip_deleted.emit(self._selected_clip_channel, self._selected_clip_id)
+            self._selected_clip_id      = -1
+            self._selected_clip_channel = -1
+            self._selected_clip_kind    = ""
+            self.update()
+            ev.accept()
+            return
+        super().keyPressEvent(ev)
 
     def mouseReleaseEvent(self, ev) -> None:
         if self._ruler_pressed:
@@ -5486,12 +5559,14 @@ class MainWindow(QMainWindow):
         self._arrange_view.clip_edit_requested        .connect(self._on_clip_edit_requested)
         self._arrange_view.clip_moved                 .connect(self._on_midi_clip_moved)
         self._arrange_view.clip_resized               .connect(self._on_midi_clip_resized)
+        self._arrange_view.clip_left_resized          .connect(self._on_midi_clip_left_resized)
         self._arrange_view.clip_deleted               .connect(self._on_midi_clip_deleted)
         self._arrange_view.clip_duplicated            .connect(self._on_midi_clip_duplicated)
         self._arrange_view.clip_create_requested      .connect(self._on_clip_create_requested)
         self._arrange_view.audio_track_remove_requested.connect(self._on_audio_track_remove)
         self._arrange_view.audio_clip_moved           .connect(self._on_audio_clip_moved)
         self._arrange_view.audio_clip_resized         .connect(self._on_audio_clip_resized)
+        self._arrange_view.audio_clip_left_resized    .connect(self._on_audio_clip_left_resized)
         self._arrange_view.audio_clip_deleted         .connect(self._on_audio_clip_deleted)
         self._arrange_view.audio_clip_duplicated      .connect(self._on_audio_clip_duplicated)
         self._arrange_view.scroll_x_changed           .connect(self._piano_roll.set_view_x)
@@ -6351,6 +6426,21 @@ class MainWindow(QMainWindow):
         self._midi.duplicate_audio_clip(track_id, clip_id)
         self._refresh_piano_roll()
 
+    @Slot(int, int, float, float)
+    def _on_midi_clip_left_resized(self, channel: int, clip_id: int,
+                                   new_start_beat: float, new_duration: float) -> None:
+        """Left-edge resize: non-destructive front trim via content_offset."""
+        self._midi.trim_clip_front(channel, clip_id, new_start_beat)
+        self._refresh_piano_roll()
+
+    @Slot(int, int, float, float)
+    def _on_audio_clip_left_resized(self, track_id: int, clip_id: int,
+                                    new_start_beat: float, new_duration_secs: float) -> None:
+        """Left-edge resize: update both start position and duration atomically."""
+        self._midi.move_audio_clip(track_id, clip_id, new_start_beat)
+        self._midi.resize_audio_clip(track_id, clip_id, new_duration_secs)
+        self._refresh_piano_roll()
+
     @Slot(int, str)
     def _on_track_renamed(self, channel: int, new_name: str) -> None:
         track = self._midi.get_track(channel)
@@ -7135,6 +7225,7 @@ class MainWindow(QMainWindow):
                 clip = MidiClip(
                     start_beat=cd["start_beat"],
                     duration=cd["duration"],
+                    content_offset=cd.get("content_offset", 0.0),
                     name=cd.get("name", ""),
                     color=cd.get("color", ""),
                     clip_id=self._midi._next_id(),

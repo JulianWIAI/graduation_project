@@ -245,11 +245,13 @@ QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus {{
     border-color: {a};
 }}
 QComboBox::drop-down {{ border: none; }}
-/* Spin box arrows drawn by us, so the field border stays closed on every OS */
-QSpinBox, QDoubleSpinBox {{ padding-right: 18px; }}
+/* Spin box arrows drawn by us, so the field border stays closed on every OS.
+   padding: top right bottom left — keep left small so the value is not squeezed
+   against the up/down buttons on narrow 48 px spinboxes (macOS rendering). */
+QSpinBox, QDoubleSpinBox {{ padding: 3px 20px 3px 4px; min-width: 24px; }}
 QSpinBox::up-button, QDoubleSpinBox::up-button,
 QSpinBox::down-button, QDoubleSpinBox::down-button {{
-    subcontrol-origin: border; width: 16px;
+    subcontrol-origin: border; width: 18px;
     background: {p["raised"]}; border-left: 1px solid {p["line_2"]};
 }}
 QSpinBox::up-button, QDoubleSpinBox::up-button {{

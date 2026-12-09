@@ -208,11 +208,12 @@ class ProjectManager:
                     for n in clip.notes
                 ]
                 clips.append({
-                    "start_beat": clip.start_beat,
-                    "duration":   clip.duration,
-                    "name":       clip.name,
-                    "color":      clip.color,
-                    "notes":      notes,
+                    "start_beat":     clip.start_beat,
+                    "duration":       clip.duration,
+                    "content_offset": clip.content_offset,
+                    "name":           clip.name,
+                    "color":          clip.color,
+                    "notes":          notes,
                 })
             tracks.append({
                 "name":    track.name,

@@ -69,20 +69,22 @@ class MidiClip:
     duplicated without touching any note data.
 
     Attributes:
-        start_beat : Clip's left edge on the project timeline (beats).
-        duration   : Visual length of the clip block (beats).  Auto-expanded
-                     when notes extend beyond it.
-        notes      : Note list with positions relative to clip start.
-        name       : Display label (defaults to parent track name).
-        color      : Hex colour; empty string = inherit from parent track.
-        clip_id    : Globally unique id assigned by MidiLogic.
+        start_beat     : Clip's left edge on the project timeline (beats).
+        duration       : Visual length of the clip block (beats).
+        content_offset : How many beats into the note content the left edge shows.
+                         Increased by front-trim; notes before this offset are hidden.
+        notes          : Note list with positions relative to clip start (beat 0 = original content start).
+        name           : Display label (defaults to parent track name).
+        color          : Hex colour; empty string = inherit from parent track.
+        clip_id        : Globally unique id assigned by MidiLogic.
     """
-    start_beat: float
-    duration:   float
-    notes:      List[MidiNote] = field(default_factory=list)
-    name:       str  = ""
-    color:      str  = ""
-    clip_id:    int  = field(default=0, compare=False, repr=False)
+    start_beat:     float
+    duration:       float
+    content_offset: float = 0.0
+    notes:          List[MidiNote] = field(default_factory=list)
+    name:           str  = ""
+    color:          str  = ""
+    clip_id:        int  = field(default=0, compare=False, repr=False)
 
     # ── Note management ───────────────────────────────────────────────────
 
@@ -108,10 +110,15 @@ class MidiClip:
         return self.start_beat + max(self.duration, content_end)
 
     def absolute_notes(self) -> List[MidiNote]:
-        """Return new MidiNote objects with absolute start_beat positions."""
+        """Return MidiNote objects with absolute start_beat positions.
+
+        Notes whose relative start_beat is before content_offset are excluded
+        (they were trimmed away by a front-edge resize).
+        """
+        offset = self.content_offset
         return [
             MidiNote(
-                start_beat=n.start_beat + self.start_beat,
+                start_beat=n.start_beat - offset + self.start_beat,
                 duration=n.duration,
                 pitch=n.pitch,
                 velocity=n.velocity,
@@ -119,6 +126,7 @@ class MidiClip:
                 note_id=n.note_id,
             )
             for n in self.notes
+            if n.start_beat >= offset
         ]
 
 
@@ -477,13 +485,29 @@ class MidiLogic:
             return False
         for clip in track.clips:
             if clip.clip_id == clip_id:
-                # Duration must cover all existing notes
-                if clip.notes:
-                    min_dur = max(n.start_beat + n.duration
-                                  for n in clip.notes) + 0.25
-                else:
-                    min_dur = 0.25
-                clip.duration = max(min_dur, new_duration)
+                clip.duration = max(0.25, new_duration)
+                return True
+        return False
+
+    def trim_clip_front(self, channel: int, clip_id: int, new_start_beat: float) -> bool:
+        """Non-destructively trim the front of a clip.
+
+        Moves the left edge to new_start_beat.  content_offset is increased so
+        notes before the new left edge are hidden; the right edge stays fixed.
+        """
+        track = self._tracks.get(channel)
+        if not track:
+            return False
+        for clip in track.clips:
+            if clip.clip_id == clip_id:
+                delta = new_start_beat - clip.start_beat
+                new_dur = clip.duration - delta
+                if new_dur < 0.25:
+                    return False
+                clip.content_offset = max(0.0, clip.content_offset + delta)
+                clip.start_beat     = max(0.0, new_start_beat)
+                clip.duration       = new_dur
+                track.clips.sort(key=lambda c: c.start_beat)
                 return True
         return False
 

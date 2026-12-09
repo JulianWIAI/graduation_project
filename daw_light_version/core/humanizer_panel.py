@@ -206,10 +206,14 @@ class HumanizerPanel(QWidget):
         self._ts_num = QSpinBox()
         self._ts_num.setRange(1, 16)
         self._ts_num.setValue(4)
-        self._ts_num.setFixedWidth(48)
+        self._ts_num.setFixedWidth(56)
         themed(self._ts_num, lambda: f"QSpinBox {{ background:{_C['deep']}; color:{_C['text']};"
             f" border:1px solid {_C['text_dim']}; border-radius:3px;"
-            f" font-size:11px; }}")
+            f" font-size:11px; padding:3px 20px 3px 4px; }}"
+            f"QSpinBox::up-button, QSpinBox::down-button {{ background:{_C['surface']};"
+            f" border-left:1px solid {_C['text_dim']}; width:18px; subcontrol-origin:border; }}"
+            f"QSpinBox::up-button {{ subcontrol-position:top right; }}"
+            f"QSpinBox::down-button {{ subcontrol-position:bottom right; }}")
         ts_sep = _make_label(" / ")
 
         # Denominator: only standard note values allowed.
