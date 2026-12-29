@@ -8069,7 +8069,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Gamepad",
                 f"{name} connected!\n\n"
                 "8 buttons → scale degrees 0–7\n"
-                "D-pad Up / Down → octave shift")
+                "D-pad Left / Right → octave shift")
         else:
             QMessageBox.warning(self, "Gamepad",
                 "No gamepad detected.\n\n"
@@ -8146,8 +8146,8 @@ class MainWindow(QMainWindow):
             gp_grid.addWidget(QLabel(note_name(m.midi_pitch)), row, 2)
             row += 1
 
-        # Fixed entries for D-pad and special actions
-        for btn, action in [("D-pad ← / ↑", "Octave +1"), ("D-pad → / ↓", "Octave −1")]:
+        # Fixed entries for D-pad
+        for btn, action in [("D-pad ←", "Octave +1"), ("D-pad →", "Octave −1")]:
             gp_grid.addWidget(QLabel(btn),    row, 0)
             gp_grid.addWidget(QLabel(action), row, 1)
             gp_grid.addWidget(QLabel("—"),    row, 2)
