@@ -69,8 +69,8 @@ PS5_OPTIONS:  int = 5
 PS5_L3:       int = 6
 PS5_R3:       int = 7
 PS5_L1:       int = 8   # corrected from 4
-PS5_R1:       int = 9   # corrected from 5
-PS5_PS:       int = 10
+PS5_R1:       int = 10  # 9 appears to be PS button on this SDL2/macOS version
+PS5_PS:       int = 9
 PS5_TOUCH:    int = 11
 PS5_MUTE:     int = 12
 # D-pad — on macOS the DualSense exposes the D-pad as four discrete buttons
@@ -335,6 +335,11 @@ class ControllerManager:
                 self._joystick.get_numhats(),
             )
             self._build_gamepad_map()
+            logger.info(
+                "Gamepad note buttons (digital): %s — analog triggers: axes %s",
+                sorted(self._gamepad_map.keys()),
+                sorted(self._axis_map.keys()),
+            )
             return True
         except ImportError:
             logger.warning("pygame not installed — gamepad support disabled.")
@@ -413,18 +418,31 @@ class ControllerManager:
 
             self._prev_states[state_key] = pressed
 
-        # --- D-pad → octave shift (Up = +1, Down = -1) ---
+        # --- D-pad → octave shift ---
         # Primary: button-based D-pad (macOS DualSense has 0 hats; D-pad = buttons 13-16).
+        # Verified physical layout on macOS SDL2:
+        #   PS5  13=Left 14=Right 15=Down 16=Up
+        #   Left(13) and Up(16) shift octave up; Right(14) and Down(15) shift down.
+        #   Both horizontal and vertical pairs are wired so all four arrows work.
         ctype = self._detect_controller_type()
-        dpad_up_btn   = PS5_DPAD_UP   if ctype != "switch" else SW_DPAD_UP
-        dpad_down_btn = PS5_DPAD_DOWN if ctype != "switch" else SW_DPAD_DOWN
+        if ctype == "switch":
+            dpad_pairs: List[Tuple[int, int]] = [
+                (SW_DPAD_UP, +1), (SW_DPAD_DOWN, -1),
+            ]
+        else:
+            dpad_pairs = [
+                (PS5_DPAD_UP,    +1),   # physical Left  → octave up
+                (PS5_DPAD_LEFT,  +1),   # physical Up    → octave up
+                (PS5_DPAD_RIGHT, -1),   # physical Right → octave down
+                (PS5_DPAD_DOWN,  -1),   # physical Down  → octave down
+            ]
         n_buttons = 0
         try:
             n_buttons = self._joystick.get_numbuttons()
         except Exception:
             pass
 
-        for btn_idx, direction in [(dpad_up_btn, +1), (dpad_down_btn, -1)]:
+        for btn_idx, direction in dpad_pairs:
             if btn_idx >= n_buttons:
                 continue
             try:
@@ -451,17 +469,17 @@ class ControllerManager:
         except Exception:
             pass
 
-        # --- Debug: log any unrecognised button press to help calibrate ---
-        if logger.isEnabledFor(logging.DEBUG):
-            try:
-                for i in range(self._joystick.get_numbuttons()):
-                    if i not in self._gamepad_map and self._joystick.get_button(i):
-                        if not self._prev_states.get(f"dbg_{i}", False):
-                            logger.debug("Unrecognised button pressed: idx=%d", i)
-                    self._prev_states[f"dbg_{i}"] = bool(
-                        self._joystick.get_button(i))
-            except Exception:
-                pass
+        # --- Log any unrecognised button press at INFO to help calibrate ---
+        try:
+            for i in range(self._joystick.get_numbuttons()):
+                is_pressed = bool(self._joystick.get_button(i))
+                if is_pressed and not self._prev_states.get(f"dbg_{i}", False):
+                    if i not in self._gamepad_map:
+                        logger.info("Unmapped button pressed: idx=%d  "
+                                    "(not assigned to a note)", i)
+                self._prev_states[f"dbg_{i}"] = is_pressed
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Private map builders
