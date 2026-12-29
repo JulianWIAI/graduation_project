@@ -57,31 +57,32 @@ QWERTY_TOP_ROW:   List[str] = list("qwertyuiop[]")
 # Controller button constants (pygame ordering on macOS)
 # ---------------------------------------------------------------------------
 
-# PS5 DualSense
+# PS5 DualSense — button indices as reported by SDL2 on macOS.
+# Verified against user hardware: L1/R1 are at 8/9 (not 4/5); 4=Create,
+# 5=Options.  D-pad Up is 13 (not 14); 14 is physical D-pad Right.
 PS5_CROSS:    int = 0
 PS5_CIRCLE:   int = 1
 PS5_SQUARE:   int = 2
 PS5_TRIANGLE: int = 3
-PS5_L1:       int = 4
-PS5_R1:       int = 5
-PS5_L2:       int = 6
-PS5_R2:       int = 7
-PS5_SHARE:    int = 8
-PS5_OPTIONS:  int = 9
-PS5_L3:       int = 10
-PS5_R3:       int = 11
-PS5_PS:       int = 12
-PS5_TOUCH:    int = 13
+PS5_CREATE:   int = 4   # formerly labelled L1 — wrong index
+PS5_OPTIONS:  int = 5
+PS5_L3:       int = 6
+PS5_R3:       int = 7
+PS5_L1:       int = 8   # corrected from 4
+PS5_R1:       int = 9   # corrected from 5
+PS5_PS:       int = 10
+PS5_TOUCH:    int = 11
+PS5_MUTE:     int = 12
 # D-pad — on macOS the DualSense exposes the D-pad as four discrete buttons
 # (not a hat), confirmed by get_numhats() == 0 on macOS with SDL2.
-PS5_DPAD_UP:    int = 14
+PS5_DPAD_UP:    int = 13  # corrected from 14
+PS5_DPAD_RIGHT: int = 14  # corrected from 17
 PS5_DPAD_DOWN:  int = 15
 PS5_DPAD_LEFT:  int = 16
-PS5_DPAD_RIGHT: int = 17   # present only when joystick reports 18+ buttons
 
 PS5_NOTE_BUTTONS: List[int] = [
     PS5_CROSS, PS5_CIRCLE, PS5_SQUARE, PS5_TRIANGLE,
-    PS5_L1, PS5_R1, PS5_L2, PS5_R2,
+    PS5_L1, PS5_R1,
 ]
 PS5_NOTE_LABELS: List[str] = ["X", "O", "□", "△", "L1", "R1", "L2", "R2"]
 
@@ -299,18 +300,23 @@ class ControllerManager:
 
     def start_gamepad_polling(self) -> bool:
         """
-        Initialise pygame and the joystick.
+        Initialise the joystick subsystem and open the first detected gamepad.
 
-        On macOS, pygame.event.pump() must run on the main thread (AppKit
-        restriction).  Therefore we do NOT start a background thread here.
-        The caller must drive polling via poll_once() from a QTimer.
+        Must be called from the main thread.  pygame.display.init() must have
+        been called first (done at app startup in main.py) so that SDL's event
+        system is already running; this function then only initialises the
+        joystick subsystem, which is fast when the device is already connected.
+        poll_once() must also be driven from the main thread via a QTimer.
 
         Returns:
             True if a joystick was found and initialised.
         """
         try:
             import pygame
-            pygame.init()
+            # pygame.display.init() was already called at app startup (main.py)
+            # so SDL's display/event subsystem is pre-warmed on the main thread.
+            # We call only pygame.joystick.init() here — NOT pygame.init() —
+            # to avoid a redundant full HID re-scan which would freeze the UI.
             pygame.joystick.init()
 
             if pygame.joystick.get_count() == 0:
@@ -531,12 +537,11 @@ class ControllerManager:
     def _build_gamepad_map(self) -> None:
         """Map the 8 note-buttons/triggers to scale degrees 0–7.
 
-        PS5  DualSense:       Cross(0), Circle(1), Square(2), Triangle(3),
-                              L1(4), R1(5) as digital buttons;
-                              L2(axis 4), R2(axis 5) as analog triggers.
+        PS5  DualSense (macOS SDL2 indices):
+            Digital: Cross(0), Circle(1), Square(2), Triangle(3), L1(8), R1(9)
+            Analog:  L2(axis 4), R2(axis 5)
+            D-pad:   Up(13)/Down(15) shift octave; Left(16)/Right(14) unused.
         Switch Pro Controller: B, A, Y, X, L, R, ZL, ZR — all digital buttons.
-
-        D-pad Up/Down shift the octave (polled as a hat, not buttons).
         """
         intervals = SCALES.get(self._scale_name, SCALES["major"])
         offset = self._octave * 12
@@ -556,10 +561,10 @@ class ControllerManager:
                         label=SWITCH_NOTE_LABELS[i],
                     )
         else:
-            # PS5 / generic: face buttons + L1/R1 are digital (buttons 0-5);
+            # PS5 / generic: face buttons + L1(8)/R1(9) are digital;
             # L2 and R2 are analog triggers exposed as axes 4 and 5.
             digital_buttons = [PS5_CROSS, PS5_CIRCLE, PS5_SQUARE, PS5_TRIANGLE,
-                               PS5_L1, PS5_R1]
+                               PS5_L1, PS5_R1]  # indices: 0,1,2,3,8,9
             digital_labels  = ["X", "O", "□", "△", "L1", "R1"]
             for i, btn_idx in enumerate(digital_buttons):
                 degree = i % len(intervals)

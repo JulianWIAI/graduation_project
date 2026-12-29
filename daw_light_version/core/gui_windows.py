@@ -8050,6 +8050,12 @@ class MainWindow(QMainWindow):
             self._gamepad_timer.stop()
             self._gamepad_timer = None
 
+        # pygame.display.init() was already called at app startup (main.py) so
+        # SDL's event system is pre-warmed.  By the time the user clicks this
+        # button the PS5 is already connected to macOS via Bluetooth, so
+        # pygame.joystick.init() + Joystick(0).init() are fast (the OS has
+        # already enumerated the HID device).  Everything stays on the main
+        # thread so pygame.event.pump() receives joystick events correctly.
         ok = self._controller.start_gamepad_polling()
         if ok:
             # Drive poll_once() from the main thread via QTimer so that

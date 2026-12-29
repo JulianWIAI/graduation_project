@@ -108,6 +108,19 @@ def main() -> int:
     controller = ControllerManager(engine, midi)
 
     # Main window — starts empty; user adds tracks via the toolbar.
+    # Pre-warm SDL's display/event subsystem on the main thread so that later
+    # pygame.joystick.init() (called when the user clicks "Gamepad verbinden")
+    # is fast and event delivery works.  We only need the display/events
+    # subsystem — NOT audio (slow AudioUnit init) and NOT joystick (would scan
+    # all HID devices now before the user has connected the controller).
+    try:
+        import pygame as _pg
+        if not _pg.display.get_init():
+            _pg.display.init()
+        log.info("pygame display subsystem pre-warmed.")
+    except Exception as _e:
+        log.warning("pygame pre-warm skipped: %s", _e)
+
     window = MainWindow(engine, midi, controller)
     window._on_scale_changed()   # populate the status bar scale label
 
