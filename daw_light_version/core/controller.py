@@ -469,17 +469,6 @@ class ControllerManager:
         except Exception:
             pass
 
-        # --- Log any unrecognised button press at INFO to help calibrate ---
-        try:
-            for i in range(self._joystick.get_numbuttons()):
-                is_pressed = bool(self._joystick.get_button(i))
-                if is_pressed and not self._prev_states.get(f"dbg_{i}", False):
-                    if i not in self._gamepad_map:
-                        logger.info("Unmapped button pressed: idx=%d  "
-                                    "(not assigned to a note)", i)
-                self._prev_states[f"dbg_{i}"] = is_pressed
-        except Exception:
-            pass
 
     # ------------------------------------------------------------------
     # Private map builders
