@@ -68,9 +68,9 @@ PS5_CREATE:   int = 4   # formerly labelled L1 — wrong index
 PS5_OPTIONS:  int = 5
 PS5_L3:       int = 6
 PS5_R3:       int = 7
-PS5_L1:       int = 8   # corrected from 4
-PS5_R1:       int = 10  # 9 appears to be PS button on this SDL2/macOS version
-PS5_PS:       int = 9
+PS5_L1:       int = 9   # confirmed: physical L1 = index 9 on macOS SDL2
+PS5_R1:       int = 10  # confirmed: physical R1 = index 10 on macOS SDL2
+PS5_PS:       int = 8   # index 8 is not L1/R1; likely PS or unmapped button
 PS5_TOUCH:    int = 11
 PS5_MUTE:     int = 12
 # D-pad — on macOS the DualSense exposes the D-pad as four discrete buttons
