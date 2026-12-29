@@ -8147,7 +8147,7 @@ class MainWindow(QMainWindow):
             row += 1
 
         # Fixed entries for D-pad and special actions
-        for btn, action in [("D-pad ↑", "Octave +1"), ("D-pad ↓", "Octave −1")]:
+        for btn, action in [("D-pad ← / ↑", "Octave +1"), ("D-pad → / ↓", "Octave −1")]:
             gp_grid.addWidget(QLabel(btn),    row, 0)
             gp_grid.addWidget(QLabel(action), row, 1)
             gp_grid.addWidget(QLabel("—"),    row, 2)
